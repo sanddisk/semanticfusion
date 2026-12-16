@@ -1,0 +1,12 @@
+# API keys: never commit real secrets
+.streamlit/secrets.toml
+.env
+
+# Python
+__pycache__/
+*.pyc
+venv/
+.venv/
+
+# Experiment outputs
+results/
