@@ -1,4 +1,4 @@
-# Complete Fixed summarizers/extractive.py
+"""Extractive summarizers: LexRank, Luhn and LSA (sumy)."""
 import re
 from sumy.parsers.plaintext import PlaintextParser
 from sumy.nlp.tokenizers import Tokenizer

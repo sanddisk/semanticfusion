@@ -1,68 +1,32 @@
-# Complete Fixed summarizers/abstractive.py
-from transformers import pipeline
+"""BART abstractive summarizer (facebook/bart-large-cnn by default, CPU)."""
+import os
+
 import torch
-import streamlit as st
+from transformers import pipeline
+
+import config
+
 
 class AbstractiveSummarizer:
-    def __init__(self, model_name: str = "facebook/bart-large-cnn", local_files_only: bool = False):
-        """Initialize abstractive summarizer with proper error handling"""
+    def __init__(self, model_name: str = config.BART_MODEL, local_files_only: bool = False):
+        """Load the summarization model. Raises if it cannot be loaded.
+
+        There is no silent fallback to a different checkpoint: the model that
+        ran is always the one named here, and it is recorded with each summary.
+        """
         if local_files_only:
-            import os
             os.environ["HF_HUB_OFFLINE"] = "1"
         self.model_name = model_name
-        self.pipe = None
-        
-        try:
-            # Try to load the primary model
-            self.pipe = pipeline(
-                "summarization",
-                model=model_name,
-                framework="pt",
-                device=-1,  # Force CPU
-                model_kwargs={
-                    "torch_dtype": torch.float32,
-                },
-                truncation=True
-            )
-            print(f"Successfully loaded {model_name}")
-            
-        except Exception as e:
-            print(f"Failed to load {model_name}: {e}")
-            
-            # Fallback to a lighter model
-            try:
-                self.model_name = "sshleifer/distilbart-cnn-12-6"
-                self.pipe = pipeline(
-                    "summarization",
-                    model=self.model_name,
-                    framework="pt",
-                    device=-1,
-                    model_kwargs={
-                        "torch_dtype": torch.float32,
-                    },
-                    truncation=True
-                )
-                print(f"Successfully loaded fallback model: {self.model_name}")
-                
-            except Exception as e2:
-                # Second fallback to an even lighter model
-                try:
-                    self.model_name = "sshleifer/distilbart-cnn-6-6"
-                    self.pipe = pipeline(
-                        "summarization",
-                        model=self.model_name,
-                        framework="pt",
-                        device=-1,
-                        model_kwargs={
-                            "torch_dtype": torch.float32,
-                        },
-                        truncation=True
-                    )
-                    print(f"Successfully loaded second fallback model: {self.model_name}")
-                    
-                except Exception as e3:
-                    print(f"All models failed to load: {e3}")
-                    raise Exception(f"Could not load any abstractive summarization model. Last error: {e3}")
+        self.pipe = pipeline(
+            "summarization",
+            model=model_name,
+            framework="pt",
+            device=-1,  # CPU
+            model_kwargs={"torch_dtype": torch.float32},
+            truncation=True,
+        )
+        # Inputs longer than the encoder limit are truncated by the tokenizer.
+        self.pipe.tokenizer.model_max_length = config.BART_MAX_INPUT_TOKENS
 
     def _summarize_once(self, text: str, max_length: int = 180, min_length: int = 30) -> str:
         """Summarize a single chunk of text"""

@@ -1,4 +1,4 @@
-"""Explicit, no-retry HTTP adapters for the LLM providers.
+"""Explicit, no-retry HTTP adapters for Gemini, Groq and Perplexity.
 
 Importing this module performs no network activity. Calls occur only when
 request_answer() is invoked by the experiment runner.
@@ -13,17 +13,15 @@ from typing import Any
 import requests
 import toml
 
-SYSTEM_PROMPT = (
-    "Answer the question directly and accurately. If it is underspecified or "
-    "you are uncertain, state the uncertainty. Do not invent facts."
-)
+import config
+from config import SYSTEM_PROMPT
 
 
 def _api_key(name: str) -> str | None:
     value = os.environ.get(name)
     if value:
         return value
-    # Then the local .streamlit/secrets.toml file (never commit real keys).
+    # Then the local .streamlit/secrets.toml file (never committed).
     local_secrets = Path(__file__).parent / ".streamlit" / "secrets.toml"
     try:
         value = toml.loads(local_secrets.read_text(encoding="utf-8")).get(name)
@@ -55,17 +53,20 @@ def _post(url: str, headers: dict[str, str], payload: dict[str, Any], timeout: i
     return response.json(), elapsed, request_id
 
 
-def request_answer(provider: str, model_id: str, query: str, *, temperature: float = 0.2,
-                   max_output_tokens: int | None = None, timeout: int = 120,
-                   perplexity_web_search: bool = True) -> dict[str, Any]:
+def request_answer(provider: str, model_id: str, query: str, *,
+                   temperature: float = config.TEMPERATURE,
+                   max_output_tokens: int | None = config.MAX_OUTPUT_TOKENS,
+                   timeout: int = config.REQUEST_TIMEOUT_SECONDS,
+                   perplexity_web_search: bool = config.PERPLEXITY_WEB_SEARCH,
+                   system_prompt: str | None = SYSTEM_PROMPT) -> dict[str, Any]:
     """Make exactly one provider request; errors are raised and never retried.
 
-    No output-token limit is sent by default (max_output_tokens=None), so each
-    provider uses its model's own maximum output length.
+    Defaults come from config.py (temperature 0.2, 512 output tokens).
+    Pass system_prompt=None to send the query without a system prompt.
     """
     provider = provider.lower()
     if provider == "google":
-        key = _api_key("GEMINI_API_KEY")
+        key = _api_key(config.API_KEY_NAMES["google"])
         if not key:
             raise RuntimeError("Set GEMINI_API_KEY in the process environment before running.")
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_id}:generateContent"
@@ -74,7 +75,7 @@ def request_answer(provider: str, model_id: str, query: str, *, temperature: flo
             generation_config["maxOutputTokens"] = max_output_tokens
         data, elapsed, request_id = _post(
             url, {"x-goog-api-key": key, "Content-Type": "application/json"},
-            {"system_instruction": {"parts": [{"text": SYSTEM_PROMPT}]},
+            {**({"system_instruction": {"parts": [{"text": system_prompt}]}} if system_prompt else {}),
              "contents": [{"role": "user", "parts": [{"text": query}]}],
              "generationConfig": generation_config}, timeout)
         candidates = data.get("candidates") or []
@@ -87,12 +88,13 @@ def request_answer(provider: str, model_id: str, query: str, *, temperature: flo
                 "provider_response_json": data}
 
     if provider == "groq":
-        key = _api_key("GROQ_API_KEY")
+        key = _api_key(config.API_KEY_NAMES["groq"])
         if not key:
             raise RuntimeError("Set GROQ_API_KEY in the process environment before running.")
         url = "https://api.groq.com/openai/v1/chat/completions"
-        payload = {"model": model_id, "messages": [{"role": "system", "content": SYSTEM_PROMPT},
-                   {"role": "user", "content": query}], "temperature": temperature}
+        messages = ([{"role": "system", "content": system_prompt}] if system_prompt else []) + \
+                   [{"role": "user", "content": query}]
+        payload = {"model": model_id, "messages": messages, "temperature": temperature}
         if max_output_tokens is not None:
             payload["max_completion_tokens"] = max_output_tokens
         data, elapsed, request_id = _post(url, {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}, payload, timeout)
@@ -105,16 +107,19 @@ def request_answer(provider: str, model_id: str, query: str, *, temperature: flo
                 "provider_response_json": data}
 
     if provider == "perplexity":
-        key = _api_key("PERPLEXITY_API_KEY")
+        key = _api_key(config.API_KEY_NAMES["perplexity"])
         if not key:
             raise RuntimeError("Set PERPLEXITY_API_KEY in the process environment before running.")
         url = "https://api.perplexity.ai/v1/agent"
-        payload: dict[str, Any] = {"model": model_id, "input": query, "instructions": SYSTEM_PROMPT,
-                                   "temperature": temperature, "max_tool_calls": 1}
+        payload: dict[str, Any] = {"model": model_id, "input": query,
+                                   "temperature": temperature}
+        if system_prompt:
+            payload["instructions"] = system_prompt
         if max_output_tokens is not None:
             payload["max_output_tokens"] = max_output_tokens
         if perplexity_web_search:
             payload["tools"] = [{"type": "web_search"}]
+            payload["max_tool_calls"] = config.PERPLEXITY_MAX_TOOL_CALLS
         data, elapsed, request_id = _post(url, {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}, payload, timeout)
         # The Agent API can return HTTP 200 for failed or cancelled model runs.
         # Check the response lifecycle explicitly before accepting output text.

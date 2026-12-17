@@ -1,6 +1,7 @@
-"""Batch runner with append-only, resumable records.
+"""Batch runner: every query x every configured model, with append-only, resumable records.
 
-Providers run concurrently, each with its own minimum spacing between requests.
+Providers run in parallel threads; requests to the same provider are spaced by
+config.PROVIDER_SPACING_SECONDS.
 """
 from __future__ import annotations
 
@@ -22,16 +23,17 @@ from typing import Any
 
 import pandas as pd
 
+import config
 from api_clients import SYSTEM_PROMPT, request_answer
 
 REQUIRED_COLUMNS = {"query_id", "category", "query_text"}
-PROMPT_VERSION = "semanticfusion-study-v1"
+PROMPT_VERSION = config.PROMPT_VERSION
 
 
 def _package_versions() -> dict[str, str]:
     versions = {}
     for distribution in ("pandas", "numpy", "scipy", "scikit-learn", "gensim", "sentence-transformers",
-                         "rouge-score", "nltk", "bert-score"):
+                         "torch", "transformers", "sumy", "requests"):
         try:
             versions[distribution] = importlib.metadata.version(distribution)
         except importlib.metadata.PackageNotFoundError:
@@ -63,7 +65,7 @@ def _append(path: Path, record: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     exists = path.exists() and path.stat().st_size > 0
     with path.open("a", newline="", encoding="utf-8") as stream:
-        writer = csv.DictWriter(stream, fieldnames=list(record.keys()), extrasaction="ignore")
+        writer = csv.DictWriter(stream, fieldnames=config.RESPONSE_COLUMNS, extrasaction="ignore")
         if not exists:
             writer.writeheader()
         writer.writerow(record)
@@ -72,14 +74,16 @@ def _append(path: Path, record: dict[str, Any]) -> None:
 
 
 def run_experiment(dataset_path: str | Path, output_root: str | Path, experiment_id: str,
-                   models: list[dict[str, str]], *, temperature: float = 0.2,
-                   max_output_tokens: int | None = None, perplexity_web_search: bool = True,
+                   models: list[dict[str, str]] | None = None, *, temperature: float = config.TEMPERATURE,
+                   max_output_tokens: int | None = config.MAX_OUTPUT_TOKENS,
+                   perplexity_web_search: bool = config.PERPLEXITY_WEB_SEARCH,
                    retry_failures: bool = False, selected_query_ids: list[str] | None = None,
                    retry_providers: set[str] | None = None,
                    selected_providers: set[str] | None = None,
                    max_requests: int | None = None,
                    on_progress=None) -> Path:
     """Run configured provider/model pairs; no implicit retry or key logging."""
+    models = models if models is not None else config.MODELS
     df = load_dataset(dataset_path)
     dataset_hash = sha256_file(dataset_path)
     if selected_query_ids is not None:
@@ -87,11 +91,11 @@ def run_experiment(dataset_path: str | Path, output_root: str | Path, experiment
         if unknown:
             raise ValueError(f"Selected query IDs are absent from the dataset: {sorted(unknown)}")
         df = df[df.query_id.isin(selected_query_ids)].copy()
-    config = {"experiment_id": experiment_id, "dataset_sha256": dataset_hash, "models": models,
+    run_config = {"experiment_id": experiment_id, "dataset_sha256": dataset_hash, "models": models,
               "temperature": temperature, "max_output_tokens": max_output_tokens,
               "perplexity_web_search": perplexity_web_search, "prompt_version": PROMPT_VERSION,
               "system_prompt": SYSTEM_PROMPT, "selected_query_ids": list(df.query_id.astype(str))}
-    config_hash = hashlib.sha256(json.dumps(config, sort_keys=True).encode()).hexdigest()
+    config_hash = hashlib.sha256(json.dumps(run_config, sort_keys=True).encode()).hexdigest()
     run_dir = Path(output_root) / experiment_id
     run_dir.mkdir(parents=True, exist_ok=True)
     saved_dataset = run_dir / "dataset.csv"
@@ -105,7 +109,7 @@ def run_experiment(dataset_path: str | Path, output_root: str | Path, experiment
         if old.get("config_sha256") != config_hash:
             raise ValueError("This experiment_id already exists with a different dataset/configuration. Choose a new ID.")
     else:
-        manifest = {**config, "config_sha256": config_hash, "created_utc": datetime.now(timezone.utc).isoformat(),
+        manifest = {**run_config, "config_sha256": config_hash, "created_utc": datetime.now(timezone.utc).isoformat(),
                     "python": sys.version, "platform": platform.platform(), "processor": platform.processor(),
                     "package_versions": _package_versions(),
                     "status": "in_progress"}
@@ -118,7 +122,7 @@ def run_experiment(dataset_path: str | Path, output_root: str | Path, experiment
     schedule = manifest.setdefault("request_schedule_history", [])
     schedule.append({"started_utc": datetime.now(timezone.utc).isoformat(),
                      "policy": "provider-specific minimum start spacing; providers run concurrently",
-                     "minimum_start_spacing_seconds": {"perplexity": 1.1, "groq": 5.5, "google": 4.0},
+                     "minimum_start_spacing_seconds": dict(config.PROVIDER_SPACING_SECONDS),
                      "selected_providers": sorted(selected_providers) if selected_providers else None})
     manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
 
@@ -132,7 +136,7 @@ def run_experiment(dataset_path: str | Path, output_root: str | Path, experiment
     rows = df.to_dict(orient="records")
     pending_by_model: list[tuple[dict[str, str], list[dict[str, Any]]]] = []
     pending_total = 0
-    provider_spacing = {"perplexity": 1.1, "groq": 5.5, "google": 4.0}
+    provider_spacing = dict(config.PROVIDER_SPACING_SECONDS)
     pace_lock = threading.Lock()
     last_request_started: dict[str, float] = {}
     for model in models:
@@ -174,6 +178,8 @@ def run_experiment(dataset_path: str | Path, output_root: str | Path, experiment
                         if wait > 0:
                             time.sleep(wait)
                         last_request_started[provider] = time.monotonic()
+                    # Timestamp = when this request is actually sent.
+                    record["timestamp_utc"] = datetime.now(timezone.utc).isoformat()
                     result = request_answer(provider, model_id, str(row["query_text"]), temperature=temperature,
                                             max_output_tokens=max_output_tokens,
                                             perplexity_web_search=perplexity_web_search)

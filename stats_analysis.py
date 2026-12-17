@@ -1,9 +1,17 @@
-"""Descriptive and paired analysis for observed non-missing per-query scores."""
+"""Statistics over per-query scores.
+
+Descriptive: n, mean, sample SD and t-based confidence interval
+(config.CONFIDENCE_LEVEL, 95%). Paired: paired t-test, Wilcoxon signed-rank,
+Holm adjustment of the Wilcoxon p-values within each family, and paired d.
+Both tables are written to CSV.
+"""
 from __future__ import annotations
 
 import numpy as np
 import pandas as pd
 from scipy import stats
+
+import config
 
 
 def descriptive(scores: pd.DataFrame, group_columns: list[str] | None = None) -> pd.DataFrame:
@@ -15,7 +23,7 @@ def descriptive(scores: pd.DataFrame, group_columns: list[str] | None = None) ->
         mean = float(np.mean(values)) if n else np.nan
         sd = float(np.std(values, ddof=1)) if n > 1 else np.nan
         sem = sd / np.sqrt(n) if n > 1 else np.nan
-        margin = float(stats.t.ppf(0.975, n - 1) * sem) if n > 1 else np.nan
+        margin = float(stats.t.ppf(0.5 + config.CONFIDENCE_LEVEL / 2, n - 1) * sem) if n > 1 else np.nan
         key_tuple = keys if isinstance(keys, tuple) else (keys,)
         rows.append({**dict(zip(group_columns, key_tuple)), "n": n, "mean": mean, "sd": sd,
                      "ci95_low": mean - margin if n > 1 else np.nan,
@@ -45,8 +53,12 @@ def paired_comparisons(scores: pd.DataFrame, *, metric: str, target: str,
             except ValueError:
                 w_p = 1.0
             sd = float(np.std(diff, ddof=1))
+            margin = float(stats.t.ppf(0.5 + config.CONFIDENCE_LEVEL / 2, n - 1) * sd / np.sqrt(n))
             rows.append({"category": category or "all", "metric": metric, "target": target, "left": left, "right": right, "n_pairs": n,
-                         "mean_difference": float(np.mean(diff)), "paired_dz": float(np.mean(diff) / sd) if sd else np.nan,
+                         "mean_difference": float(np.mean(diff)),
+                         "mean_difference_ci95_low": float(np.mean(diff)) - margin,
+                         "mean_difference_ci95_high": float(np.mean(diff)) + margin,
+                         "paired_dz": float(np.mean(diff) / sd) if sd else np.nan,
                          "paired_t_p": float(t_result.pvalue), "wilcoxon_p": w_p})
     out = pd.DataFrame(rows)
     if not out.empty:
@@ -85,3 +97,13 @@ def analyze_file(input_csv: str, output_dir: str) -> tuple[str, str]:
     paired = pd.concat([x for x in comparisons if not x.empty], ignore_index=True) if any(not x.empty for x in comparisons) else pd.DataFrame()
     paired_path = out / "paired_comparisons.csv"; paired.to_csv(paired_path, index=False)
     return str(desc_path), str(paired_path)
+
+
+if __name__ == "__main__":
+    import argparse
+    parser = argparse.ArgumentParser(description="Descriptive statistics and paired tests from scores.csv.")
+    parser.add_argument("scores_csv")
+    parser.add_argument("output_dir")
+    args = parser.parse_args()
+    desc_path, paired_path = analyze_file(args.scores_csv, args.output_dir)
+    print(f"Saved {desc_path}\nSaved {paired_path}")

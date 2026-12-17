@@ -1,1 +1,1 @@
-# summarizers package
+"""Extractive (sumy) and abstractive (BART) summarizers."""

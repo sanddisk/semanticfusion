@@ -1,4 +1,15 @@
-"""Offline metric analysis of raw responses and saved summary outputs."""
+"""Similarity scoring of answers and summaries (no API calls).
+
+Metrics (config.METRICS):
+  tfidf_cosine             scikit-learn TF-IDF cosine (config.TFIDF_PARAMS)
+  gensim_tfidf_bow_cosine  plain cosine over Gensim TF-IDF bag-of-words vectors
+  sbert_cosine             Sentence-BERT cosine (config.SBERT_MODEL)
+
+Targets: query_to_answer, query_to_summary, summary_to_source_block,
+answer_to_answer. TF-IDF and Gensim models are fitted over all texts of one
+target. ROUGE/BLEU/BERTScore are computed only when the dataset has a
+non-empty gold_reference column.
+"""
 from __future__ import annotations
 
 import argparse
@@ -10,6 +21,8 @@ import numpy as np
 import pandas as pd
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.metrics.pairwise import cosine_similarity
+
+import config
 
 METRICS = ("tfidf_cosine", "gensim_tfidf_bow_cosine", "sbert_cosine",
            "rouge1_f", "rouge2_f", "rougeL_f", "bleu", "bertscore_f1")
@@ -26,8 +39,7 @@ def _score_pairs(pairs: list[tuple[str, str]], meta: list[dict], selected: set[s
         for indices in groups.values():
             block = [text for i in indices for text in pairs[i]]
             try:
-                vectorizer = TfidfVectorizer(max_features=1000, stop_words="english", ngram_range=(1, 2),
-                                             lowercase=True, strip_accents="unicode")
+                vectorizer = TfidfVectorizer(**config.TFIDF_PARAMS)
                 matrix = vectorizer.fit_transform(block)
                 for local_i, output_i in enumerate(indices):
                     scores[output_i] = float(cosine_similarity(matrix[2*local_i], matrix[2*local_i+1])[0, 0])
@@ -58,7 +70,7 @@ def _score_pairs(pairs: list[tuple[str, str]], meta: list[dict], selected: set[s
         # optional TensorFlow/Keras 3 installation blocking PyTorch inference.
         os.environ["USE_TF"] = "0"
         from sentence_transformers import SentenceTransformer
-        model = SentenceTransformer("all-MiniLM-L6-v2", local_files_only=True)
+        model = SentenceTransformer(config.SBERT_MODEL, device=config.SBERT_DEVICE)
         embeddings = model.encode(texts, normalize_embeddings=True, show_progress_bar=True)
         output["sbert_cosine"] = [float(np.dot(embeddings[2*i], embeddings[2*i+1])) for i in range(len(pairs))]
     return output
@@ -120,7 +132,8 @@ def score_file(responses_csv: str, output_csv: str, *, include_sbert: bool = Tru
 
     # Preserve the original answer-to-answer comparison as a separate target.
     for qid, group in successes.groupby("query_id", sort=False):
-        group = group.drop_duplicates(["provider", "model_id"], keep="last")
+        # Fixed provider order, so each pair is always labelled the same way.
+        group = group.drop_duplicates(["provider", "model_id"], keep="last").sort_values("provider")
         for i in range(len(group)):
             for j in range(i + 1, len(group)):
                 left, right = group.iloc[i], group.iloc[j]
@@ -179,7 +192,7 @@ def score_file(responses_csv: str, output_csv: str, *, include_sbert: bool = Tru
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser()
+    parser = argparse.ArgumentParser(description="Score a run folder's responses and summaries.")
     parser.add_argument("responses_csv")
     parser.add_argument("output_csv")
     parser.add_argument("--summaries-csv")
